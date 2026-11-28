@@ -799,3 +799,15 @@ input[type='number']::-webkit-inner-spin-button:hover {
 .gs-step { user-select: none; }
 .gs-reset.ghost { visibility: hidden; }
 .st-spd-base { min-width: 3.9em; }
+
+/* Inventaire : tri (affichage) et réorganisation (ordre enregistré) */
+.gs-list-tools { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-left: auto; }
+.gs-sort { font-size: 0.9rem; padding: 3px 6px; max-width: 100%; }
+.gs-reorder { font-size: 0.9rem; white-space: nowrap; }
+.gs-reorder.on { color: #1a120a; background: linear-gradient(180deg, #f0cc6a, #d9a441); border-color: #8a6212; }
+.gs-inv-group li.gs-move-row { display: flex; align-items: center; gap: 10px; padding: 6px 10px; background: rgba(0, 0, 0, 0.22); border: 1px solid rgba(74, 56, 36, 0.8); border-radius: 4px; cursor: grab; user-select: none; }
+.gs-move-row b { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.gs-grip { color: var(--accent); font-size: 1.1rem; line-height: 1; }
+.gs-move-row.dragging { opacity: 0.45; }
+.gs-inv-group li.gs-move-row.drop-before { box-shadow: 0 -3px 0 0 var(--accent); }
+.gs-inv-group li.gs-move-row.drop-after { box-shadow: 0 3px 0 0 var(--accent); }

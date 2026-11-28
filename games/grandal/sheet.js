@@ -29,6 +29,7 @@
 import * as Y from 'yjs'
 import { h, liveRender } from '../../src/dom.js'
 import { setupStatus, statusViews, stepOf, SHIFT_STEP } from './status.js'
+import { SORTS, sortView, moveItem, averageRoll } from './lists.js'
 
 export const STATS = [
   { key: 'vitalite', label: 'Vitalité' },
@@ -181,6 +182,17 @@ export function setupGrandalSheets(ctx) {
   let confirmingLine = null // ligne dont on confirme la suppression (« catégorie#index »)
   let confirmingDamage = null // ligne de dégâts dont on confirme la suppression (« index de l'arme#index de la ligne »)
   let confirmingDelete = false // étape de confirmation de la suppression (dans la fiche, pas de boîte du navigateur)
+  let reordering = null // clé de la liste d'inventaire en cours de réorganisation (une seule à la fois)
+  let dragged = null // ligne en cours de glissement : { cat, i }
+  // Tri affiché par liste : préférence locale (l'ordre enregistré n'est pas modifié)
+  const SORT_STORE = 'grandal:invSort'
+  let sortModes = {}
+  try { sortModes = JSON.parse(localStorage.getItem(SORT_STORE)) ?? {} } catch { /* sans mémoire locale */ }
+  const setSortMode = (key, mode) => {
+    if (mode === 'manual') delete sortModes[key]
+    else sortModes[key] = mode
+    try { localStorage.setItem(SORT_STORE, JSON.stringify(sortModes)) } catch { /* sans mémoire locale */ }
+  }
 
   const ownerName = (c) => ctx.ownerOf(c.get('name'), c.get('player'))
   const isMine = (c) => !!ownerName(c) && ownerName(c).toLowerCase() === ctx.me().name.toLowerCase()
@@ -266,13 +278,15 @@ export function setupGrandalSheets(ctx) {
     lineSnaps.clear()
     confirmingLine = null
     confirmingDamage = null
+    reordering = null
+    dragged = null
     sheetEl.hidden = true
     sheetEl.innerHTML = ''
   }
   function open(id) {
     if (!characters.has(id)) return
     if (id !== openId && dirty()) { pendingDiscard = () => open(id); render(); return } // une autre fiche : on abandonne d'abord les modifications
-    if (id !== openId) { endDraft(); confirmingDelete = false; confirmingSection = null; editingLines.clear(); lineSnaps.clear(); confirmingLine = null; confirmingDamage = null }
+    if (id !== openId) { endDraft(); confirmingDelete = false; confirmingSection = null; editingLines.clear(); lineSnaps.clear(); confirmingLine = null; confirmingDamage = null; reordering = null; dragged = null }
     ctx.onOpen?.()
     openId = id
     sheetEl.hidden = false
@@ -338,7 +352,7 @@ export function setupGrandalSheets(ctx) {
     const a = sheetEl.ownerDocument.activeElement
     return !!a && a.tagName === 'SELECT' && sheetEl.contains(a) && !chosenSelects.has(a)
   }
-  const render = liveRender(sheetEl, build, { busy: () => pressing || usingSelect() })
+  const render = liveRender(sheetEl, build, { busy: () => pressing || usingSelect() || !!dragged })
   sheetEl.addEventListener('change', (e) => {
     if (e.target.tagName !== 'SELECT') return
     chosenSelects.add(e.target)
@@ -347,7 +361,7 @@ export function setupGrandalSheets(ctx) {
     const rank = selects().indexOf(e.target)
     setTimeout(() => { if (!e.target.isConnected) selects()[rank]?.focus({ preventScroll: true }) })
   }, true)
-  sheetEl.addEventListener('pointerdown', () => { pressing = true }, true)
+  sheetEl.addEventListener('pointerdown', () => { pressing = true; dragged = null }, true)
   sheetEl.addEventListener('keydown', (e) => { if (e.key === 'Tab') pressing = true }, true)
   /** Rendu en attente après Tab : le focus est replacé sur l'élément de même rang (un bouton redessiné le perdrait) */
   const renderKeepingFocus = () => {
@@ -626,6 +640,90 @@ export function setupGrandalSheets(ctx) {
       }),
     }, cat.add)
 
+    // ---- Tri et réorganisation (lists.js) ----
+    // Dégâts moyens d'une arme : somme de ses lignes (null si aucune n'a de jet)
+    const weaponAverage = (w) => {
+      const rolls = weaponDamages(w).map((d) => {
+        const p = d.dice ? parseDice(d.dice) : null
+        const bonus = resolveBonus(d)
+        if (!p) return bonus || null
+        const [count, faces] = p.split('d').map(Number)
+        return averageRoll(count, faces, bonus)
+      }).filter((v) => v !== null)
+      return rolls.length ? rolls.reduce((a, b) => a + b, 0) : null
+    }
+    const sortModeOf = (cat) => (reordering === cat.key ? 'manual' : sortModes[cat.key] ?? 'manual')
+    // Une ligne ouverte garde sa place tant qu'elle n'est pas validée : elle est triée sur son état à l'ouverture (nouvelle : à la fin)
+    const ordered = (cat, list) => sortView(list, sortModeOf(cat), (it, i) => {
+      const snap = lineSnaps.get(lineKey(cat.key, i))
+      const ref = snap === undefined ? it : snap === NEW_LINE ? {} : JSON.parse(snap)
+      return { name: ref.name, damage: cat.kind === 'weapon' && snap !== NEW_LINE ? weaponAverage(ref) : null }
+    })
+    // Les indices des lignes ouvertes ne suivent pas les déplacements : elles sont refermées avant de réorganiser
+    const toggleReorder = (cat) => {
+      const on = reordering !== cat.key
+      reordering = on ? cat.key : null
+      if (on) { clearLines(cat.key); setSortMode(cat.key, 'manual') }
+      render()
+    }
+    // En-tête d'une liste : choix du tri (pour tous) et « Réorganiser » (MJ et propriétaire), dès qu'il y a de quoi ranger
+    const listTools = (cat, list, moreToMove = false) => {
+      const on = reordering === cat.key
+      const sortable = list.length > 1
+      const movable = mayEdit && (sortable || moreToMove)
+      if (!on && !sortable && !movable) return false
+      return h('span', { class: 'gs-list-tools' },
+        !on && sortable && h('select', {
+          class: 'gs-sort', 'aria-label': `Trier : ${cat.label}`, title: 'Trier l’affichage (votre ordre enregistré n’est pas modifié)',
+          onchange: (e) => { setSortMode(cat.key, e.target.value); render() },
+        }, SORTS.filter((s) => !s.weaponsOnly || cat.kind === 'weapon').map((s) => h('option', { value: s.key, selected: s.key === sortModeOf(cat) }, s.label))),
+        (on || movable) && h('button', {
+          class: `small gs-reorder${on ? ' on' : ''}`, 'aria-pressed': String(on), 'aria-label': on ? `Terminer la réorganisation : ${cat.label}` : `Réorganiser : ${cat.label}`,
+          title: on ? 'Terminer la réorganisation' : 'Changer l’ordre des lignes (glisser-déposer ou ▲ / ▼)',
+          onclick: () => toggleReorder(cat),
+        }, on ? '✓ Terminé' : '⇅ Réorganiser'))
+    }
+    // Boutons ▲ / ▼ ; après un déplacement, le focus suit l'élément (utile au clavier)
+    const moveButtons = (id, index, length, name, move) => {
+      const go = (to, dir) => {
+        move(to)
+        const at = (d) => sheetEl.querySelector(`[data-move="${id}|${to}|${d}"]:not(:disabled)`)
+        // Au tour suivant : après un clic, le rendu attend le relâchement de la souris (voir « pressing »)
+        setTimeout(() => (at(dir) ?? at(dir === 'up' ? 'down' : 'up'))?.focus({ preventScroll: true }))
+      }
+      return h('span', { class: 'gs-line-btns' }, [['up', -1, '▲', 'Monter'], ['down', 1, '▼', 'Descendre']].map(([dir, d, icon, verb]) => h('button', {
+        class: 'gs-line-btn', disabled: index + d < 0 || index + d >= length, title: verb, 'aria-label': `${verb} « ${name} »`,
+        'data-move': `${id}|${index}|${dir}`, onclick: () => go(index + d, dir),
+      }, icon)))
+    }
+    // Ligne en réorganisation : poignée, nom, ▲ / ▼ ; elle se glisse sur une autre ligne de la même liste
+    const reorderRow = (cat, it, i, list, change) => {
+      const name = it.name || cat.label
+      const here = () => !!dragged && dragged.cat === cat.key && dragged.i !== i
+      const unmark = (el) => el.classList.remove('drop-before', 'drop-after')
+      return h('li', {
+        class: 'gs-move-row', draggable: true, title: 'Glisser pour déplacer',
+        ondragstart: (e) => { dragged = { cat: cat.key, i }; e.dataTransfer.setData('application/x-grandal-line', String(i)); e.dataTransfer.effectAllowed = 'move'; e.currentTarget.classList.add('dragging') },
+        ondragover: (e) => { if (!here()) return; e.preventDefault(); e.currentTarget.classList.add(dragged.i < i ? 'drop-after' : 'drop-before') },
+        ondragleave: (e) => unmark(e.currentTarget),
+        ondrop: (e) => {
+          if (!here()) return
+          e.preventDefault()
+          e.stopPropagation()
+          const from = dragged.i
+          dragged = null
+          change((l) => moveItem(l, from, i))
+        },
+        ondragend: (e) => { e.currentTarget.classList.remove('dragging'); dragged = null; if (render.isPending()) render() },
+      },
+      h('span', { class: 'gs-grip', 'aria-hidden': 'true' }, '⠿'),
+      h('b', {}, name),
+      moveButtons(cat.key, i, list.length, name, (to) => change((l) => moveItem(l, i, to))))
+    }
+    const listRows = (cat, list, change, row) => h('ul', {}, reordering === cat.key
+      ? list.map((it, i) => reorderRow(cat, it, i, list, change))
+      : ordered(cat, list).map(({ item, i }) => row(cat, item, i, list, change)))
+
     // Armes : ligne par défaut « Mains nues » (2d4 + modificateur de Force) tant que la liste n'a jamais été modifiée ; ensuite c'est une ligne
     // comme les autres, modifiable et supprimable
     const legacyUnarmed = live('unarmed', {})
@@ -701,9 +799,9 @@ export function setupGrandalSheets(ctx) {
           h('button', { class: 'small gs-add-damage', title: 'Ajouter un autre type de dégâts à cette arme', onclick: () => changeDamages((l) => [...l, newDamage()]) }, '+ Dégâts')),
         h('textarea', { rows: 2, value: it.desc ?? '', placeholder: 'Description (particularités…)', 'aria-label': 'Description de l’arme', onchange: (e) => patch({ desc: e.target.value }) })))
     }
-    const weaponsGroup = (cat, list, change) => h('div', { class: 'gs-inv-group gs-inv-weapons' }, h('div', { class: 'gs-inv-head' }, h('h4', {}, cat.label)),
-      list.length ? h('ul', {}, list.map((it, i) => weaponRow(cat, it, i, list, change))) : h('p', { class: 'muted' }, 'Aucune'),
-      mayEdit && addLine(cat, change, { name: '', desc: '', damages: [newDamage()] }))
+    const weaponsGroup = (cat, list, change) => h('div', { class: 'gs-inv-group gs-inv-weapons' }, h('div', { class: 'gs-inv-head' }, h('h4', {}, cat.label), listTools(cat, list)),
+      list.length ? listRows(cat, list, change, weaponRow) : h('p', { class: 'muted' }, 'Aucune'),
+      mayEdit && reordering !== cat.key && addLine(cat, change, { name: '', desc: '', damages: [newDamage()] }))
 
     // Équipement, objets et sous-sections ajoutées : une ligne = un nom + une description
     const sections = live('inventory:sections', []) // [{ id, name }] sous-sections ajoutées, affichées dans la catégorie Objets
@@ -721,13 +819,19 @@ export function setupGrandalSheets(ctx) {
     }
     // En-tête d'une sous-section ajoutée : nom modifiable à la volée ; « Supprimer » seulement en mode « Modifier » (avec
     // confirmation), appliqué au clic sur « Terminer ». Armes, Équipement et Objets ne se suppriment pas.
-    const subHead = (cat, list, custom) => h('div', { class: 'gs-inv-head' },
+    const subHead = (cat, list, custom, place) => h('div', { class: 'gs-inv-head' },
+      // Pendant la réorganisation d'« Objets », les sous-sections elles-mêmes se montent et se descendent
+      place && place.length > 1 && moveButtons('sections', place.index, place.length, custom.name, (to) => changeSections((l) => {
+        const other = place.ids[to]
+        return moveItem(l, l.findIndex((x) => x.id === custom.id), l.findIndex((x) => x.id === other))
+      })),
       mayEdit
         ? h('input', {
           class: 'gs-section-name', value: custom.name, maxLength: 40, 'aria-label': 'Nom de la sous-section',
           onchange: (e) => changeSections((l) => l.map((x) => (x.id === custom.id ? { ...x, name: e.target.value.trim() || x.name } : x))),
         })
         : h('h5', {}, custom.name),
+      listTools(cat, list),
       ed && (confirmingSection === custom.id
         ? h('span', { class: 'gs-inv-confirm' },
           h('span', {}, `Supprimer « ${custom.name} »${list.length > 1 ? ` et ses ${list.length} lignes` : list.length ? ' et sa ligne' : ''} ?`),
@@ -735,8 +839,8 @@ export function setupGrandalSheets(ctx) {
           h('button', { class: 'small danger', onclick: () => { confirmingSection = null; clearLines(cat.key); draft.removedSections.push(custom.id); render() } }, 'Oui, supprimer'))
         : h('button', { class: 'small danger', title: 'Supprimer cette sous-section (appliqué avec « Terminer »)', onclick: () => { confirmingSection = custom.id; render() } }, 'Supprimer')))
     const groupLines = (cat, list, change) => [
-      list.length ? h('ul', {}, list.map((it, i) => simpleRow(cat, it, i, list, change))) : h('p', { class: 'muted' }, cat.empty),
-      mayEdit && addLine(cat, change, { name: '', desc: '' }),
+      list.length ? listRows(cat, list, change, simpleRow) : h('p', { class: 'muted' }, cat.empty),
+      mayEdit && reordering !== cat.key && addLine(cat, change, { name: '', desc: '' }),
     ].filter(Boolean)
     const addSection = () => {
       const input = sheetEl.querySelector('.gs-add-section input')
@@ -746,14 +850,17 @@ export function setupGrandalSheets(ctx) {
     }
     const listOf = (key) => ({ list: live(`inventory:${key}`, []), change: (fn) => c.set(`inventory:${key}`, fn(live(`inventory:${key}`, []))) })
     // Les sous-sections ajoutées s'affichent dans la catégorie Objets, sous ses propres lignes
-    const subSections = () => sections.filter((sec) => !(ed && draft.removedSections.includes(sec.id))).map((sec) => {
+    const shownSections = () => sections.filter((sec) => !(ed && draft.removedSections.includes(sec.id)))
+    const subSections = () => shownSections().map((sec, index, shown) => {
       const cat = { key: `custom:${sec.id}`, label: sec.name, kind: 'simple', add: '+ Ligne', empty: 'Aucune ligne' }
       const { list, change } = listOf(cat.key)
-      return h('div', { class: 'gs-inv-sub' }, subHead(cat, list, sec), groupLines(cat, list, change))
+      const place = reordering === 'items' && { index, length: shown.length, ids: shown.map((x) => x.id) }
+      return h('div', { class: 'gs-inv-sub' }, subHead(cat, list, sec, place), groupLines(cat, list, change))
     })
     const simpleGroup = (cat) => {
       const { list, change } = listOf(cat.key)
-      return h('div', { class: 'gs-inv-group' }, h('div', { class: 'gs-inv-head' }, h('h4', {}, cat.label)), groupLines(cat, list, change),
+      const tools = listTools(cat, list, cat.key === 'items' && mayEdit && shownSections().length > 1)
+      return h('div', { class: 'gs-inv-group' }, h('div', { class: 'gs-inv-head' }, h('h4', {}, cat.label), tools), groupLines(cat, list, change),
         cat.key === 'items' && subSections(),
         // Nouvelle sous-section (MJ et joueur propriétaire)
         cat.key === 'items' && mayEdit && h('div', { class: 'gs-add-section' },
